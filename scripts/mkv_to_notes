@@ -1,0 +1,359 @@
+#!/bin/bash
+set -euo pipefail
+
+# ── Resolve script directory (handles symlinks) ──
+script_path="${BASH_SOURCE[0]}"
+while [ -L "$script_path" ]; do
+  link_target="$(readlink "$script_path")"
+  case "$link_target" in
+    /*) script_path="$link_target" ;;
+    *)  script_path="$(dirname "$script_path")/$link_target" ;;
+  esac
+done
+script_dir="$(cd "$(dirname "$script_path")" && pwd -P)"
+
+# ── Auto-load .env from script directory ──
+env_file="$script_dir/.env"
+if [ -f "$env_file" ]; then
+  set -a
+  . "$env_file"
+  set +a
+fi
+
+# ──────────────────────────────────────────────
+# mkv_to_notes — extract audio, transcribe, summarize
+# ──────────────────────────────────────────────
+#
+# Usage:
+#   mkv_to_notes ~/Videos/2025-05-26_Sprint_Planning.mkv
+#
+# Creates alongside input:
+#   * 2025-05-26_Sprint_Planning_Transcript.txt
+#   * 2025-05-26_Sprint_Planning_Summary.md
+#
+# Config via env vars (or .env):
+#   LLM_API_URL       (default: https://api.deepseek.com/v1)
+#   LLM_API_KEY       (fallback: DEEPSEEK_API_KEY)
+#   LLM_MODEL         (default: deepseek-chat)
+#   LLM_MODEL_FALLBACK (optional: tried if primary is rate-limited)
+#   WHISPER_MODEL     (default: base.en)
+# ──────────────────────────────────────────────
+
+# --- Dependency check ---
+for cmd in ffmpeg whisper-cli curl jq; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "error: '$cmd' is required but not found" >&2
+    exit 1
+  fi
+done
+
+# --- Argument handling ---
+if [ $# -ne 1 ]; then
+  echo "usage: mkv_to_notes <input.mkv>" >&2
+  exit 1
+fi
+
+input="$1"
+if [ ! -f "$input" ]; then
+  echo "error: file not found: $input" >&2
+  exit 1
+fi
+
+# --- Derived paths ---
+input_dir="$(dirname "$input")"
+input_base="$(basename "$input")"
+input_name="${input_base%.*}"
+transcript_file="${input_dir}/${input_name}_Transcript.txt"
+summary_file="${input_dir}/${input_name}_Summary.md"
+
+temp_wav="$(mktemp /tmp/mkv_to_notes_XXXXXXXX.wav)"
+temp_json="${temp_wav}.json"
+
+# --- Cleanup temp files on exit ---
+cleanup() {
+  rm -f "$temp_wav" "$temp_json"
+}
+trap cleanup EXIT
+
+# --- Whisper model resolution ---
+whisper_model="${WHISPER_MODEL:-base.en}"
+
+if [ -f "$whisper_model" ]; then
+  model_path="$whisper_model"
+else
+  model_path=""
+  for dir in \
+    "/opt/homebrew/share/whisper-cpp/models" \
+    "/usr/local/share/whisper-cpp/models" \
+    "$HOME/.whisper-cpp/models" \
+    "$HOME/.local/share/whisper-cpp/models"; do
+    candidate="$dir/ggml-${whisper_model}.bin"
+    if [ -f "$candidate" ]; then
+      model_path="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -z "$model_path" ]; then
+  echo "error: whisper model '${whisper_model}' not found. Download it first:" >&2
+  echo "  curl -L -o <model_dir>/ggml-${whisper_model}.bin" >&2
+  echo "    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${whisper_model}.bin" >&2
+  exit 1
+fi
+
+# --- Read /dev/tty helper for interactive prompts ---
+prompt_choice() {
+  local prompt_text="$1" default="$2"
+  local valid="$3" answer
+  while true; do
+    echo -n "$prompt_text" >/dev/tty
+    read -r answer </dev/tty
+    answer="${answer:-$default}"
+    case "$answer" in
+      [$valid]) echo "$answer"; return 0 ;;
+      *) echo "Invalid choice." >/dev/tty ;;
+    esac
+  done
+}
+
+# ─────────────────────────────────────────────────
+# Step 1 — Transcript handling
+# ─────────────────────────────────────────────────
+
+should_transcribe=true
+
+if [ -f "$transcript_file" ]; then
+  choice=$(prompt_choice \
+    "[O]verwrite, [U]se existing, [C]ancel? " "O" "OoUuCc")
+  case "$choice" in
+    [Cc]) echo "Cancelled." >&2; exit 0 ;;
+    [Uu]) should_transcribe=false ;;
+  esac
+fi
+
+if [ "$should_transcribe" = true ]; then
+  echo "Extracting audio from ${input_base}..."
+  ffmpeg -i "$input" -vn -ar 16000 -ac 1 -f wav -y "$temp_wav" -loglevel error
+
+  echo "Transcribing (model: ${whisper_model})..."
+  whisper-cli -m "$model_path" -f "$temp_wav" -oj -nt 2>/dev/null
+
+  echo "Saving transcript..."
+  jq -r '[.transcription[] | "\(.timestamps.from) --> \(.timestamps.to)  \(.text | sub("^ "; ""))"] | join("\n")' "$temp_json" > "$transcript_file"
+fi
+
+transcript_text=$(cat "$transcript_file")
+
+# ─────────────────────────────────────────────────
+# Step 2 — Summary handling
+# ─────────────────────────────────────────────────
+
+skip_summary=false
+
+if [ -f "$summary_file" ]; then
+  choice=$(prompt_choice \
+    "[R]ecreate, [K]eep existing, [C]ancel? " "R" "RrKkCc")
+  case "$choice" in
+    [Kk]) cat "$summary_file"; skip_summary=true ;;
+    [Cc]) echo "Cancelled." >&2; exit 0 ;;
+  esac
+fi
+
+if [ "$skip_summary" = true ]; then
+  echo ""
+  echo "Done!"
+  exit 0
+fi
+
+# ─────────────────────────────────────────────────
+# Step 3 — Call LLM with retry
+# ─────────────────────────────────────────────────
+
+api_url="${LLM_API_URL:-https://api.deepseek.com/v1}"
+api_key="${LLM_API_KEY:-${DEEPSEEK_API_KEY:-}}"
+model="${LLM_MODEL:-deepseek-chat}"
+fallback_model="${LLM_MODEL_FALLBACK:-}"
+max_direct_tokens="${MAX_DIRECT_TOKENS:-7000}"
+chunk_tokens="${CHUNK_TOKENS:-3000}"
+
+if [ -z "$api_key" ]; then
+  echo "error: LLM_API_KEY or DEEPSEEK_API_KEY must be set" >&2
+  exit 1
+fi
+
+# --- Load prompts ---
+system_prompt_file="$script_dir/system_prompt.md"
+if [ -f "$system_prompt_file" ]; then
+  system_prompt=$(cat "$system_prompt_file")
+else
+  system_prompt='You are an expert meeting notes assistant. Given a transcript, produce structured notes with:
+- Meeting Title
+- Date & Participants (if discernible)
+- Key Discussion Points (bullet list)
+- Decisions Made
+- Action Items (owner, task)
+- Next Steps'
+fi
+
+chunk_prompt_file="$script_dir/chunk_prompt.md"
+if [ -f "$chunk_prompt_file" ]; then
+  chunk_prompt=$(cat "$chunk_prompt_file")
+else
+  chunk_prompt='Summarize this section of a meeting transcript concisely. Capture key discussion points, decisions, and any action items mentioned.'
+fi
+
+# --- Token estimation (rough: ~4 chars per token for English) ---
+estimate_tokens() {
+  local text="$1"
+  echo $((${#text} / 4))
+}
+
+# --- Generic LLM call with retry ---
+call_llm() {
+  local model="$1" outfile="$2" system="$3" user_msg="$4"
+  local max_retries=5 retry_delay=5 attempt=1
+
+  local request_body
+  request_body=$(jq -n \
+    --arg model "$model" \
+    --arg system "$system" \
+    --arg user "$user_msg" \
+    '{
+      model: $model,
+      messages: [
+        { role: "system", content: $system },
+        { role: "user",   content: $user }
+      ]
+    }')
+
+  while [ $attempt -le $max_retries ]; do
+    echo "  Calling LLM (model: ${model})..."
+
+    response=$(curl -s -w "\n%{http_code}" "$api_url/chat/completions" \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer $api_key" \
+      -d "$request_body")
+
+    http_code=$(echo "$response" | tail -1)
+    body=$(echo "$response" | sed '$d')
+
+    if [ "$http_code" = "200" ]; then
+      echo "$body" | jq -r '.choices[0].message.content' > "$outfile"
+      return 0
+    fi
+
+    if [ "$http_code" = "429" ]; then
+      echo "  Rate limited (429). Retrying in ${retry_delay}s... (attempt $attempt/$max_retries)" >&2
+      sleep "$retry_delay"
+      retry_delay=$((retry_delay + 5))
+      attempt=$((attempt + 1))
+      continue
+    fi
+
+    if [ "$http_code" = "402" ]; then
+      echo "  error: Insufficient credits." >&2
+      return 1
+    fi
+
+    echo "  error: API returned HTTP $http_code" >&2
+    echo "$body" | jq -r '.error.message // .' >&2
+    return 1
+  done
+
+  echo "  error: Rate limited after $max_retries retries." >&2
+  return 1
+}
+
+# --- LLM call with fallback model ---
+call_llm_with_fallback() {
+  local model="$1" outfile="$2" system="$3" user_msg="$4"
+  if ! call_llm "$model" "$outfile" "$system" "$user_msg"; then
+    if [ -n "$fallback_model" ]; then
+      echo "  Trying fallback model: $fallback_model" >&2
+      call_llm "$fallback_model" "$outfile" "$system" "$user_msg" || return 1
+    else
+      return 1
+    fi
+  fi
+}
+
+# --- Decide direct vs chunked summarization ---
+estimated_tokens=$(estimate_tokens "$transcript_text")
+
+if [ "$estimated_tokens" -le "$max_direct_tokens" ]; then
+  user_msg="Generate meeting notes from this transcript:
+
+${transcript_text}"
+  call_llm_with_fallback "$model" "$summary_file" "$system_prompt" "$user_msg" || exit 1
+else
+  echo "Long transcript (~${estimated_tokens} tokens). Summarizing in sections..."
+
+  # Temp directory for chunks and section summaries
+  chunk_dir="$(mktemp -d /tmp/mkv_to_notes_chunks_XXXXXXXX)"
+  trap "rm -rf '$chunk_dir' '$temp_wav' '$temp_json'" EXIT
+
+  chunk_chars=$((chunk_tokens * 4))
+
+  # Write transcript to temp file for awk splitting
+  echo "$transcript_text" > "$chunk_dir/full.txt"
+
+  # Split into chunks at newline boundaries
+  num_chunks=$(awk -v target="$chunk_chars" -v outdir="$chunk_dir" '
+    BEGIN { chunk = 0 }
+    {
+      buf = buf $0 "\n"
+      if (length(buf) >= target) {
+        f = outdir "/chunk_" chunk ".txt"
+        printf "%s", buf > f
+        close(f)
+        buf = ""
+        chunk++
+      }
+    }
+    END {
+      if (buf != "") {
+        f = outdir "/chunk_" chunk ".txt"
+        printf "%s", buf > f
+        close(f)
+        chunk++
+      }
+      print chunk
+    }
+  ' "$chunk_dir/full.txt")
+
+  echo "  Split into $num_chunks sections."
+
+  # Summarize each chunk
+  for ((i = 0; i < num_chunks; i++)); do
+    chunk_file="${chunk_dir}/chunk_${i}.txt"
+    chunk_summary="${chunk_dir}/summary_${i}.txt"
+    chunk_text=$(cat "$chunk_file")
+
+    echo "  Section $((i + 1)) of $num_chunks..."
+    call_llm_with_fallback "$model" "$chunk_summary" "$chunk_prompt" "$chunk_text"
+  done
+
+  # Combine section summaries
+  combined_file="$chunk_dir/combined.txt"
+  for ((i = 0; i < num_chunks; i++)); do
+    echo "--- Section $((i + 1)) ---" >> "$combined_file"
+    cat "${chunk_dir}/summary_${i}.txt" >> "$combined_file"
+    echo "" >> "$combined_file"
+  done
+
+  combined_text=$(cat "$combined_file")
+
+  # Final meeting notes pass
+  echo "  Generating final meeting notes..."
+  user_msg="Generate meeting notes from this transcript:
+
+${combined_text}"
+  call_llm_with_fallback "$model" "$summary_file" "$system_prompt" "$user_msg" || exit 1
+fi
+
+# --- Done ---
+echo ""
+echo "Done!"
+echo "  Transcript: $transcript_file"
+echo "  Summary:    $summary_file"
