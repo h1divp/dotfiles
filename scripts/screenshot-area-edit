@@ -1,10 +1,13 @@
 #!/bin/sh
+set -e
 
 SAVEDIR=~/Media/Screenshots
 FILENAME="$SAVEDIR/$(date +'%Y-%m-%d-%H%M%S_screenshot.png')"
 EXPENDED_FILENAME="${FILENAME/#\~/$HOME}"
  
-grim -g "$(slurp)" "$EXPENDED_FILENAME"
+GEOMETRY=$(slurp) || exit 0
+[ -n "$GEOMETRY" ] || exit 0
+grim -g "$GEOMETRY" "$EXPENDED_FILENAME"
 swappy -f "$EXPENDED_FILENAME" -o "$EXPENDED_FILENAME"
  
 wl-copy < "$EXPENDED_FILENAME"

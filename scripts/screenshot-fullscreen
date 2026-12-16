@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 
 SAVEDIR=~/Media/Screenshots
 FILENAME="$SAVEDIR/$(date +'%Y-%m-%d-%H%M%S_screenshot.png')"
