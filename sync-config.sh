@@ -25,6 +25,7 @@ cat > "$ITEMS_FILE" <<- 'ITEMS'
 	waybar|~/.config/waybar/|config/waybar/
 	yazi|~/.config/yazi/|config/yazi/
 	mimeapps.list|~/.config/mimeapps.list|config/mimeapps.list
+	owocr_config.ini|~/.config/owocr_config.ini|config/owocr_config.ini
 	scripts|~/.scripts/|scripts/
 	sddm|/etc/sddm.conf|etc/sddm/sddm.conf
 ITEMS

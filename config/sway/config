@@ -201,6 +201,7 @@ input type:keyboard {
     bindsym Print exec ~/.scripts/screenshot-fullscreen --notify
     bindsym Shift+Print exec ~/.scripts/screenshot-area --notify
     bindsym Ctrl+Print exec ~/.scripts/screenshot-area-edit --notify
+    bindsym Alt+Print exec ~/.scripts/owocr-toggle
 
     bindsym $mod+F12 exec alacritty -e btop
     bindsym $mod+F10 exec alacritty -e bluetui
